@@ -2,7 +2,9 @@
 title: "Case Analysis"
 author: "Can"
 date: "2026-10-30"
-output: html_document
+output:
+  html_document: default
+  pdf_document: default
 ---
 
 ```{r setup, include=FALSE}
@@ -30,7 +32,7 @@ data <- data %>%
     Minutes = (Duration * 60)
   )
 data$PatientType <- as.factor(data$PatientType)
-data
+head(data)
 
 ```
 
@@ -106,7 +108,7 @@ arr1 <- data %>%
     DayIndex = as.numeric(as.factor(Date)) - 1,
     ContinuousTime = (DayIndex * 9) + (Time - 8),
     InterArrivalTimeHours = ContinuousTime - lag(ContinuousTime), # find difference in fraction of hours
-    InterArrivalTimeMinutes = round(InterArrivalTimeHours * 60) # convert hour gap to minute gap 
+    InterArrivalTimeMinutes = InterArrivalTimeHours * 60 # convert hour gap to minute gap 
   ) %>%
   filter(!is.na(InterArrivalTimeMinutes))
 
@@ -117,7 +119,7 @@ arr2 <- data %>%
     DayIndex = as.numeric(as.factor(Date)) - 1,
     ContinuousTime = (DayIndex * 9) + (Time - 8),
     InterArrivalTimeHours = ContinuousTime - lag(ContinuousTime), # find difference in fraction of hours
-    InterArrivalTimeMinutes = round(InterArrivalTimeHours * 60) # convert hour gap to minute gap
+    InterArrivalTimeMinutes = InterArrivalTimeHours * 60 # convert hour gap to minute gap
   ) %>%
   filter(!is.na(InterArrivalTimeMinutes))
 
@@ -158,35 +160,47 @@ lambda1 <- 1 / samplearrmu
 
 # now prep for the bootstrap
 # set the  number of runs and a matrix to hold the means for dura and arr
-nlendura <- length(data$Minutes)
+# 1. Fix sample size to ONLY count Type 1 patients (356, not 565)
+nlendura <- sum(data$PatientType == "Type 1")
 nlenarr1 <- length(arr1$InterArrivalTimeMinutes)
 
 B <- 10000
-meansdura <- numeric(length = B) 
-sdsdura <- numeric(length = B)
+meansdura    <- numeric(B)
+sdsdura      <- numeric(B)
+q95_dura     <- numeric(B) # 95th percentile scan duration (for timeslot sizing)
+prob_over_30 <- numeric(B) # Prob. a scan exceeds 30 minutes
+meansarr     <- numeric(B)
+daily_arr    <- numeric(B) # Expected Type 1 patients per 9-hour working day
 
-meansarr <- numeric(length = B) 
-
-# now do a for loop where we do a bunch of normals to find the "true" mean
+set.seed(42) # Ensures reproducible results for your report
 for (i in 1:B) {
-  # generate normal based on params for duration
-  samplebootdura <- rnorm(n = nlendura, mean = samplemu, sd = samplesd)
-  meansdura[i] <- mean(samplebootdura)
-  sdsdura[i] <- sd(samplebootdura)
+  # Duration bootstrap (Normal)
+  samplebootdura  <- rnorm(n = nlendura, mean = samplemu, sd = samplesd)
+  meansdura[i]    <- mean(samplebootdura)
+  sdsdura[i]      <- sd(samplebootdura)
   
-  # generate exponential based on params for arrival
-  samplebootarr <- rexp(n = nlenarr1, rate = lambda1)
-  meansarr[i] <- mean(samplebootarr)
+  # Interpretable duration quantities for hospital staff
+  q95_dura[i]     <- qnorm(0.95, mean = meansdura[i], sd = sdsdura[i])
+  prob_over_30[i] <- 1 - pnorm(30, mean = meansdura[i], sd = sdsdura[i])
+  
+  # Arrival bootstrap (Exponential)
+  samplebootarr   <- rexp(n = nlenarr1, rate = lambda1)
+  meansarr[i]     <- mean(samplebootarr)
+  
+  # Convert mean inter-arrival (minutes) to expected patients per 9-hour day (540 mins)
+  daily_arr[i]    <- 540 / meansarr[i]
 }
 
-## for duration
+## Duration CIs & Output
+ci_mean_dura <- quantile(meansdura, c(0.025, 0.975))
+ci_sd_dura   <- quantile(sdsdura, c(0.025, 0.975))
+ci_q95_dura  <- quantile(q95_dura, c(0.025, 0.975))
+ci_prob_30   <- quantile(prob_over_30, c(0.025, 0.975))
 
-ci_lower <- quantile(meansdura, 0.025)
-ci_upper <- quantile(meansdura, 0.975)
-
-cat("Baseline Mean:", round(samplemu, 4), " with SD:", round(samplesd, 4),"\n")
-cat("Bootstrap Mean:", round(mean(meansdura), 4)," with SD:", round(mean(sdsdura), 4), "\n")
-cat("95% CI for : [", round(ci_lower, 4), ",", round(ci_upper, 4), "]\n")
+cat("Mean Duration:", round(samplemu, 2), "min | 95% CI: [", round(ci_mean_dura[1], 2), ",", round(ci_mean_dura[2], 2), "]\n")
+cat("SD Duration:  ", round(samplesd, 2), "min | 95% CI: [", round(ci_sd_dura[1], 2), ",", round(ci_sd_dura[2], 2), "]\n")
+cat("95th Percentile Duration:", round(qnorm(0.95, samplemu, samplesd), 2), "min | 95% CI: [", round(ci_q95_dura[1], 2), ",", round(ci_q95_dura[2], 2), "]\n")
+cat("Prob(Duration > 30 min): ", round((1 - pnorm(30, samplemu, samplesd)) * 100, 1), "% | 95% CI: [", round(ci_prob_30[1] * 100, 1), "%,", round(ci_prob_30[2] * 100, 1), "%]\n")
 
 # plot these to make it clear how the bootstrap and sample params interact
 par(mfrow = c(1, 2)) 
@@ -197,26 +211,132 @@ abline(v = samplemu, col = "red", lwd = 2, lty = 2) # Marks the baseline mean
 # plot distribution of simulated standard deviations
 hist(sdsdura, main = "Bootstrap Distribution: SD",  xlab = "Simulated SDs (minutes)", col = "lightgreen", border = "white")
 abline(v = samplesd, col = "red", lwd = 2, lty = 2) # Marks the baseline SD
+
+## for arrival
 # Reset plotting layout to default
 par(mfrow = c(1, 1))
 
-## for arrival
+## Arrival CIs & Output
+ci_arrival <- quantile(meansarr, c(0.025, 0.975))
+ci_daily   <- quantile(daily_arr, c(0.025, 0.975))
 
-ci_arrival_lower <- quantile(meansarr, 0.025)
-ci_arrival_upper <- quantile(meansarr, 0.975)
+cat("Mean Inter-Arrival Time:", round(samplearrmu, 2), "minutes | 95% CI: [", round(ci_arrival[1], 2), ",", round(ci_arrival[2], 2), "]\n")
+cat("Expected Patients/Day:  ", round(540 / samplearrmu, 2), "patients | 95% CI: [", round(ci_daily[1], 2), ",", round(ci_daily[2], 2), "]\n")
 
-cat("Baseline Mean Inter-Arrival:", round(samplearrmu, 4), "hours\n")
-cat("95% CI: [", round(ci_arrival_lower, 4), ",", round(ci_arrival_upper, 4), "]\n")
-
-hist(meansarr, main = "Bootstrap Distribution: Inter-Arrival Mean", 
-     xlab = "Simulated Means (hours)", col = "orange", border = "white")
+hist(meansarr, main = "Bootstrap Distribution: Inter-Arrival Mean",
+     xlab = "Simulated Means (minutes)", col = "orange", border = "white")
 abline(v = samplearrmu, col = "black", lwd = 2, lty = 2)
-
 ```
 
 # Patient Type 2
 
 For patient 2, using the distribution for duration of scans and arrival times we found above, we run some bootstrapping to find the corresponding uncertainties.
 
+The results are called from a different script to avoid redoing heavy computations at each knit.
+
+```{r type2-tables, echo=FALSE, message=FALSE}
+library(knitr)
+library(dplyr)
+
+# Only run Type2.R automatically if the output files haven't been generated yet
+if (!file.exists("type2_duration_results.csv")) {
+  source("Type2.R")
+}
+
+# Load saved results
+t2_dur <- read.csv("type2_duration_results.csv")
+t2_arr <- read.csv("type2_arrival_results.csv")
+t2_mc  <- read.csv("type2_montecarlo_results.csv")
+
+# Format Duration Table (Non-parametric vs. Parametric comparison)
+t2_dur_clean <- t2_dur %>%
+  mutate(
+    Estimate = round(estimate, 2),
+    `95% CI` = paste0("[", round(lower, 2), ", ", round(upper, 2), "]")
+  ) %>%
+  select(Quantity = quantity, Method = method, Estimate, `95% CI`)
+
+kable(t2_dur_clean, caption = "Patient Type 2: Scan Duration Estimates and 95% Bootstrap CIs")
+
+# Format Arrival Table
+t2_arr_clean <- t2_arr %>%
+  mutate(
+    Estimate = round(estimate, 2),
+    `95% CI` = paste0("[", round(lower, 2), ", ", round(upper, 2), "]")
+  ) %>%
+  select(Quantity = quantity, Estimate, `95% CI`)
+
+kable(t2_arr_clean, caption = "Patient Type 2: Arrival Estimates and 95% Non-Parametric Bootstrap CIs")
+```
 
 
+```{r type2-plots, echo=FALSE, out.width="80%", fig.align="center", fig.cap=c("Type 2 scan durations with fitted Lognormal and Gamma densities.", "Type 2 daily patient counts compared to a Poisson distribution.", "Monte Carlo validation: 95% CI coverage under correct vs. misspecified models.")}
+knitr::include_graphics(c(
+  "figures/type2_hist_durations.png",
+  "figures/type2_interarrival.png",
+  "figures/type2_daily_counts.png",
+  "figures/type2_montecarlo_coverage.png"
+))
+```
+
+# Summary of Statistical Analysis Values
+
+```{r des-summary-table, echo=FALSE, message=FALSE}
+library(dplyr)
+library(knitr)
+
+# Load Type 2 saved objects & results
+t2_in  <- readRDS("type2_inputs.rds")
+t2_dur <- read.csv("type2_duration_results.csv") %>%
+  filter(method == "plug-in + nonparametric bootstrap")
+t2_arr <- read.csv("type2_arrival_results.csv")
+
+# Helper to pull a single formatted estimate + CI from Type 2 CSVs
+get_t2 <- function(df, q) {
+  row <- df %>% filter(quantity == q)
+  list(
+    est = round(row$estimate, 2),
+    ci  = paste0("[", round(row$lower, 2), ", ", round(row$upper, 2), "]")
+  )
+}
+
+t2_dur_mean <- get_t2(t2_dur, "mean")
+t2_dur_q95  <- get_t2(t2_dur, "q95")
+t2_arr_day  <- get_t2(t2_arr, "mean_per_day")
+t2_arr_ia   <- get_t2(t2_arr, "mean_interarrival_min")
+
+# Format fitted Gamma parameters for Type 2 (if available)
+gamma_txt <- if (!is.null(t2_in$fit_gamma)) {
+  paste0("Gamma(shape = ", round(t2_in$fit_gamma["shape"], 2),
+         ", rate = ", round(t2_in$fit_gamma["rate"], 4), ")")
+} else {
+  "Empirical resampling"
+}
+
+# Build consolidated DES input table
+des_table <- data.frame(
+  Patient = c("Type 1", "Type 1", "Type 2", "Type 2"),
+  Component = c("Scan Duration", "Arrivals", "Scan Duration", "Arrivals"),
+  `DES Model` = c(
+    "Normal(mu, sigma)",
+    "Exponential(lambda)",
+    paste0("Empirical resampling (or ", gamma_txt, ")"),
+    "Empirical daily counts (non-Poisson)"
+  ),
+  `Point Estimate / Parameters` = c(
+    paste0("mu = ", round(samplemu, 2), " min; sigma = ", round(samplesd, 2), " min"),
+    paste0("Mean gap = ", round(samplearrmu, 2), " min (lambda = ", round(lambda1, 4), "/min; ", round(540 / samplearrmu, 2), "/day)"),
+    paste0("Mean = ", t2_dur_mean$est, " min; 95th pct = ", t2_dur_q95$est, " min"),
+    paste0("Mean = ", t2_arr_day$est, "/day (range ", min(t2_in$daily_counts), "-", max(t2_in$daily_counts), "); Mean gap = ", t2_arr_ia$est, " min")
+  ),
+  `95% Bootstrap CI` = c(
+    paste0("mu: [", round(ci_mean_dura[1], 2), ", ", round(ci_mean_dura[2], 2), "]; sigma: [", round(ci_sd_dura[1], 2), ", ", round(ci_sd_dura[2], 2), "]"),
+    paste0("Gap: [", round(ci_arrival[1], 2), ", ", round(ci_arrival[2], 2), "] min (", round(ci_daily[1], 2), "-", round(ci_daily[2], 2), "/day)"),
+    paste0("Mean: ", t2_dur_mean$ci, "; 95th: ", t2_dur_q95$ci),
+    paste0("Daily: ", t2_arr_day$ci, "; Gap: ", t2_arr_ia$ci, " min")
+  ),
+  check.names = FALSE
+)
+
+kable(des_table, caption = "Consolidated Statistical Inputs for the Discrete Event Simulation (all times in minutes)")
+```
