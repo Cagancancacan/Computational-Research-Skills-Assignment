@@ -74,7 +74,7 @@ boxDura <- ggplot(data, aes(x = PatientType, y = Minutes, fill = PatientType)) +
        x = "Patient Type", 
        y = "Duration (minutes)") +
   stat_boxplot(geom = "errorbar", width = 0.2) +
-  scale_y_continuous(breaks = seq(0, ceiling(max(data$Duration)), by = 0.25)) +
+  scale_y_continuous(breaks = seq(0, 90, by = 10)) +
   theme_minimal()
 
 # want to visualise the statistics together with the boxplot, so use the gridExtra package to place them together
@@ -82,8 +82,6 @@ tdura <- t(dura)
 duraVisual <- tableGrob(tdura)
 
 grid.arrange(boxDura, duraVisual, ncol = 2, widths = c(2, 1.35))
-
-
 
 ```
 The dots are outliers, which here are categorised as being more than 1.5 times the interquartile range above the third quartile, or below the first quartile.
@@ -270,7 +268,7 @@ kable(t2_arr_clean, caption = "Patient Type 2: Arrival Estimates and 95% Non-Par
 ```
 
 
-```{r type2-plots, echo=FALSE, out.width="80%", fig.align="center", fig.cap=c("Type 2 scan durations with fitted Lognormal and Gamma densities.", "Type 2 daily patient counts compared to a Poisson distribution.", "Monte Carlo validation: 95% CI coverage under correct vs. misspecified models.")}
+```{r type2-plots, echo=FALSE, out.width="80%", fig.align="center", fig.cap=c("Type 2 scan durations with fitted Lognormal and Gamma densities.", "Type 2 inter-arrival times compared to an Exponential distribution.", "Type 2 daily patient counts compared to a Poisson distribution.", "Monte Carlo validation: 95% CI coverage under correct vs. misspecified models.")}
 knitr::include_graphics(c(
   "figures/type2_hist_durations.png",
   "figures/type2_interarrival.png",
@@ -339,4 +337,5 @@ des_table <- data.frame(
 )
 
 kable(des_table, caption = "Consolidated Statistical Inputs for the Discrete Event Simulation (all times in minutes)")
+
 ```
