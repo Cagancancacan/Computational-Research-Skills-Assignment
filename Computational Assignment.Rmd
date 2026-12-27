@@ -81,7 +81,10 @@ boxDura <- ggplot(data, aes(x = PatientType, y = Minutes, fill = PatientType)) +
 tdura <- t(dura)
 duraVisual <- tableGrob(tdura)
 
-grid.arrange(boxDura, duraVisual, ncol = 2, widths = c(2, 1.35))
+scanbox <- grid.arrange(boxDura, duraVisual, ncol = 2, widths = c(2, 1.35))
+scanbox
+
+ggsave("scan_boxplot.jpg", plot = scanbox, width = 10, height = 6, dpi = 300)
 
 ```
 The dots are outliers, which here are categorised as being more than 1.5 times the interquartile range above the third quartile, or below the first quartile.
@@ -224,6 +227,62 @@ cat("Expected Patients/Day:  ", round(540 / samplearrmu, 2), "patients | 95% CI:
 hist(meansarr, main = "Bootstrap Distribution: Inter-Arrival Mean",
      xlab = "Simulated Means (minutes)", col = "orange", border = "white")
 abline(v = samplearrmu, col = "black", lwd = 2, lty = 2)
+```
+
+```{r type1-fitted-ggplot, fig.width=10, fig.height=4.5, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(gridExtra)
+
+# 1. Extract Patient Type 1 data and fitted parameters
+dur1  <- data$Minutes[data$PatientType == "Type 1"]
+ia1   <- na.omit(arr1$InterArrivalTimeMinutes)
+
+mu1   <- mean(dur1)
+sd1   <- sd(dur1)
+rate1 <- 1 / mean(ia1)
+
+df_dur <- data.frame(Minutes = dur1)
+df_ia  <- data.frame(InterArrival = ia1)
+
+# 2. Scan Durations + Fitted Normal Curve
+p_dur <- ggplot(df_dur, aes(x = Minutes)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20,
+                 fill = "lightblue", color = "white") +
+  stat_function(fun = dnorm, args = list(mean = mu1, sd = sd1),
+                color = "red", linewidth = 1) +
+  labs(
+    title = "Type 1: Scan Durations vs. Fitted Normal",
+    subtitle = paste0("Normal(mu = ", round(mu1, 2), ", sd = ", round(sd1, 2), ")"),
+    x = "Scan Duration (minutes)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+# 3. Inter-Arrival Times + Fitted Exponential Curve
+p_ia <- ggplot(df_ia, aes(x = InterArrival)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20,
+                 fill = "orange", color = "white") +
+  stat_function(fun = dexp, args = list(rate = rate1),
+                color = "blue", linewidth = 1) +
+  labs(
+    title = "Type 1: Inter-Arrival Times vs. Fitted Exponential",
+    subtitle = paste0("Exp(lambda = ", round(rate1, 4), "/min)"),
+    x = "Inter-Arrival Time (minutes)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+# 4. Display side-by-side in the knitted document
+combined_t1 <- arrangeGrob(p_dur, p_ia, ncol = 2)
+grid::grid.newpage()
+grid::grid.draw(combined_t1)
+
+# 5. Save both individual figures and the combined figure to figures/
+dir.create("figures", showWarnings = FALSE)
+
+ggsave("figures/type1_hist_durations.png",    plot = p_dur,       width = 6,  height = 4,   dpi = 300)
+ggsave("figures/type1_hist_interarrival.png", plot = p_ia,        width = 6,  height = 4,   dpi = 300)
+ggsave("figures/type1_fitted_combined.png",   plot = combined_t1, width = 10, height = 4.5, dpi = 300)
 ```
 
 # Patient Type 2
