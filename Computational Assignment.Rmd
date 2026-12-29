@@ -398,3 +398,743 @@ des_table <- data.frame(
 kable(des_table, caption = "Consolidated Statistical Inputs for the Discrete Event Simulation (all times in minutes)")
 
 ```
+
+# Discrete Event Simulation
+
+```{r DES}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+set.seed(2025)
+
+# Load the Type 2 inputs created by Type2_analysis.R
+type2_inputs <- readRDS("type2_inputs.rds")
+
+# Simulation settings
+N_DAYS <- 30       # number of working days on which patients call
+N_REPS <- 5       # number of simulation replications
+
+OPEN <- 8 * 60      # 08:00, in minutes after midnight
+CLOSE <- 17 * 60    # 17:00
+DAY_LENGTH <- CLOSE - OPEN  # 540 minutes
+
+# Slot lengths to investigate
+type1_slots <- c(25, 30, 35)
+type2_slots <- c(40, 50, 60)
+
+# Type 1 estimates from the statistical analysis
+type1_mean <- 25.71
+type1_sd   <- 5.84
+type1_arrival_rate <- 16.94 / DAY_LENGTH  # patients per working minute
+
+# Type 2 empirical inputs
+type2_durations <- type2_inputs$durations_min
+type2_call_times <- type2_inputs$call_times_by_day
+
+# Remove any empty historical days from the sampling pool.
+# Days with zero Type 2 patients remain valid and are retained.
+stopifnot(length(type2_call_times) > 0)
+
+# ------------------------------------------------------------
+# Generate Type 1 arrivals
+# ------------------------------------------------------------
+
+generate_type1 <- function(n_days) {
+
+  patients <- vector("list", n_days)
+
+  for (day in seq_len(n_days)) {
+
+    # Number of Type 1 calls during a 540-minute working day
+    n <- rpois(1, lambda = type1_arrival_rate * DAY_LENGTH)
+
+    # Conditional on n, Poisson-process arrival times are
+    # distributed uniformly over the working day.
+    call_times <- sort(runif(n, min = 0, max = DAY_LENGTH))
+
+    # Normally distributed scan durations
+    durations <- rnorm(n, mean = type1_mean, sd = type1_sd)
+
+    # Prevent physically impossible negative durations
+    while (any(durations <= 0)) {
+      bad <- durations <= 0
+      durations[bad] <- rnorm(sum(bad),
+                              mean = type1_mean,
+                              sd = type1_sd)
+    }
+
+    if (n > 0) {
+      patients[[day]] <- data.frame(
+        patient_id = paste0("T1_D", day, "_", seq_len(n)),
+        type = "Type 1",
+        request_day = day,
+        call_time = call_times,
+        duration = durations
+      )
+    } else {
+      patients[[day]] <- NULL
+    }
+  }
+
+  bind_rows(patients)
+}
+
+
+# ------------------------------------------------------------
+# Generate Type 2 arrivals
+# ------------------------------------------------------------
+
+generate_type2 <- function(n_days) {
+
+  patients <- vector("list", n_days)
+
+  # Sample whole historical days, rather than sampling daily
+  # counts and call times separately. This preserves the
+  # observed relationship between the count and call times.
+  historical_days <- sample(
+    seq_along(type2_call_times),
+    size = n_days,
+    replace = TRUE
+  )
+
+  for (day in seq_len(n_days)) {
+
+    historical_day <- historical_days[day]
+
+    # Original call times are decimal hours, e.g. 8.5 = 08:30.
+    # Convert to minutes after 08:00.
+    call_times_hours <- as.numeric(
+      type2_call_times[[historical_day]]
+    )
+
+    call_times <- sort((call_times_hours - 8) * 60)
+
+    n <- length(call_times)
+
+    if (n > 0) {
+
+      # Empirical resampling of Type 2 scan durations
+      durations <- sample(
+        type2_durations,
+        size = n,
+        replace = TRUE
+      )
+
+      patients[[day]] <- data.frame(
+        patient_id = paste0("T2_D", day, "_", seq_len(n)),
+        type = "Type 2",
+        request_day = day,
+        call_time = call_times,
+        duration = durations
+      )
+    } else {
+      patients[[day]] <- NULL
+    }
+  }
+
+  bind_rows(patients)
+}
+
+
+# ------------------------------------------------------------
+# Generate all patients for one replication
+# ------------------------------------------------------------
+
+generate_demand <- function(n_days) {
+
+  t1 <- generate_type1(n_days)
+  t2 <- generate_type2(n_days)
+
+  patients <- bind_rows(t1, t2) %>%
+    arrange(request_day, call_time, type)
+
+  patients$patient_id <- seq_len(nrow(patients))
+
+  patients
+}
+
+# ------------------------------------------------------------
+# Find the earliest available slot for one patient
+# ------------------------------------------------------------
+
+find_earliest_slot <- function(
+    patient_type,
+    request_day,
+    slot_length,
+    machine_end,
+    policy
+) {
+
+  # Old policy: each type has its own machine
+  if (policy == "old") {
+
+    eligible_machines <- if (patient_type == "Type 1") 1 else 2
+
+  } else {
+
+    # New policy: both types can use either machine
+    eligible_machines <- c(1, 2)
+  }
+
+  # Appointments cannot be made on the request day
+  appointment_day <- request_day + 1
+
+  repeat {
+
+    candidates <- data.frame(
+      machine = eligible_machines,
+      start = sapply(eligible_machines, function(m) {
+        machine_end[m, appointment_day]
+      })
+    )
+
+    # Select the earliest available machine and time
+    candidates <- candidates %>%
+      arrange(start, machine)
+
+    chosen <- candidates[1, ]
+
+    # Check that the entire planned slot fits before 17:00
+    if (chosen$start + slot_length <= DAY_LENGTH) {
+
+      return(list(
+        machine = chosen$machine,
+        day = appointment_day,
+        start = chosen$start
+      ))
+    }
+
+    # If no eligible machine has room, try the next day
+    appointment_day <- appointment_day + 1
+  }
+}
+
+
+# ------------------------------------------------------------
+# Schedule all patients under one policy and slot combination
+# ------------------------------------------------------------
+
+allocate_appointments <- function(
+    patients,
+    slot1,
+    slot2,
+    policy,
+    n_days
+) {
+
+  # Extra days allow the simulation to schedule the waiting list
+  # generated near the end of the demand-generation period.
+  max_days <- n_days + 1000
+
+  # Each machine starts each day at 08:00.
+  # Values here are minutes after 08:00.
+  machine_end <- matrix(
+    0,
+    nrow = 2,
+    ncol = max_days
+  )
+
+  appointments <- vector("list", nrow(patients))
+
+  for (i in seq_len(nrow(patients))) {
+
+    patient <- patients[i, ]
+
+    slot_length <- if (patient$type == "Type 1") {
+      slot1
+    } else {
+      slot2
+    }
+
+    slot <- find_earliest_slot(
+      patient_type = patient$type,
+      request_day = patient$request_day,
+      slot_length = slot_length,
+      machine_end = machine_end,
+      policy = policy
+    )
+
+    # Reserve the planned appointment slot
+    machine_end[slot$machine, slot$day] <-
+      slot$start + slot_length
+
+    appointments[[i]] <- data.frame(
+      patient_id = patient$patient_id,
+      type = patient$type,
+      request_day = patient$request_day,
+      call_time = patient$call_time,
+      duration = patient$duration,
+      slot_length = slot_length,
+      machine = slot$machine,
+      appointment_day = slot$day,
+      appointment_start = slot$start
+    )
+  }
+
+  bind_rows(appointments)
+}
+
+# ------------------------------------------------------------
+# Simulate actual scan starts and finishes
+# ------------------------------------------------------------
+
+run_scans <- function(appointments) {
+
+  appointments <- appointments %>%
+    arrange(machine, appointment_day, appointment_start)
+
+  appointments$actual_start <- NA_real_
+  appointments$actual_finish <- NA_real_
+
+  # Each machine-day is processed independently.
+  groups <- appointments %>%
+    group_by(machine, appointment_day) %>%
+    group_split()
+
+  results <- vector("list", length(groups))
+
+  for (g in seq_along(groups)) {
+
+    day_data <- groups[[g]] %>%
+      arrange(appointment_start)
+
+    previous_finish <- 0
+
+    for (j in seq_len(nrow(day_data))) {
+
+      booked_start <- day_data$appointment_start[j]
+      duration <- day_data$duration[j]
+
+      # A scan cannot start before its booked time or before
+      # the previous scan on that machine has finished.
+      actual_start <- max(booked_start, previous_finish)
+
+      actual_finish <- actual_start + duration
+
+      day_data$actual_start[j] <- actual_start
+      day_data$actual_finish[j] <- actual_finish
+
+      previous_finish <- actual_finish
+    }
+
+    results[[g]] <- day_data
+  }
+
+  bind_rows(results)
+}
+
+# ------------------------------------------------------------
+# Calculate performance measures
+# ------------------------------------------------------------
+
+calculate_performance <- function(scans, n_demand_days) {
+
+  # The final appointment day may be later than the arrival period.
+  # Include every day on which appointments were scheduled.
+  total_days <- max(scans$appointment_day)
+
+  # Booking lead time, in working days
+  scans$lead_time <- scans$appointment_day - scans$request_day
+
+  # Waiting time after the planned appointment, in minutes
+  scans$waiting_time <- pmax(
+    0,
+    scans$actual_start - scans$appointment_start
+  )
+
+  # Actual scan time that falls within regular hours.
+  # The day starts at 0 and closes at 540 minutes.
+  scans$regular_scan_time <- pmax(
+    0,
+    pmin(scans$actual_finish, DAY_LENGTH) -
+      pmin(scans$actual_start, DAY_LENGTH)
+  )
+
+  # Overtime for each scan is the part of its finish time
+  # beyond the 540-minute regular working day.
+  scans$overtime_contribution <- pmax(
+    0,
+    scans$actual_finish - pmax(scans$actual_start, DAY_LENGTH)
+  )
+
+  # Machine-day overtime: the final finish time minus 17:00,
+  # if the machine finishes after 17:00.
+  machine_days <- scans %>%
+    group_by(machine, appointment_day) %>%
+    summarise(
+      final_finish = max(actual_finish),
+      overtime = max(0, final_finish - DAY_LENGTH),
+      .groups = "drop"
+    )
+
+  total_overtime <- sum(machine_days$overtime)
+
+  overtime_days <- sum(machine_days$overtime > 0)
+
+  # Utilisation across all machine-days in the appointment period
+  total_regular_capacity <- 2 * total_days * DAY_LENGTH
+
+  utilisation <- sum(scans$regular_scan_time) /
+    total_regular_capacity
+
+  # Average patient-level indicators
+  results <- data.frame(
+    mean_lead_time = mean(scans$lead_time),
+    median_lead_time = median(scans$lead_time),
+    q90_lead_time = unname(quantile(scans$lead_time, 0.90)),
+
+    mean_waiting_time = mean(scans$waiting_time),
+    median_waiting_time = median(scans$waiting_time),
+    q90_waiting_time = unname(quantile(scans$waiting_time, 0.90)),
+
+    total_overtime = total_overtime,
+    overtime_days = overtime_days,
+
+    utilisation = utilisation,
+
+    pct_delayed = mean(scans$waiting_time > 0) * 100,
+
+    pct_finished_by_17 = mean(
+      scans$actual_finish <= DAY_LENGTH
+    ) * 100,
+
+    total_patients = nrow(scans),
+
+    appointment_days = total_days
+  )
+
+  results
+}
+
+# ------------------------------------------------------------
+# Define all slot combinations and policies
+# ------------------------------------------------------------
+
+experiments <- expand.grid(
+  slot1 = type1_slots,
+  slot2 = type2_slots,
+  stringsAsFactors = FALSE
+)
+
+policies <- c("old", "new")
+
+all_results <- vector(
+  "list",
+  N_REPS * nrow(experiments) * length(policies)
+)
+
+result_index <- 1
+
+
+# ------------------------------------------------------------
+# Main simulation loop
+# ------------------------------------------------------------
+
+for (rep in seq_len(N_REPS)) {
+
+  cat("Running replication", rep, "of", N_REPS, "\n")
+
+  # Generate demand once per replication
+  patients <- generate_demand(N_DAYS)
+
+  for (e in seq_len(nrow(experiments))) {
+
+    slot1 <- experiments$slot1[e]
+    slot2 <- experiments$slot2[e]
+
+    for (policy in policies) {
+
+      # Allocate appointment slots
+      appointments <- allocate_appointments(
+        patients = patients,
+        slot1 = slot1,
+        slot2 = slot2,
+        policy = policy,
+        n_days = N_DAYS
+      )
+
+      # Simulate actual scanning
+      scans <- run_scans(appointments)
+
+      # Calculate performance indicators
+      performance <- calculate_performance(
+        scans = scans,
+        n_demand_days = N_DAYS
+      )
+
+      # Add experiment information
+      performance$replication <- rep
+      performance$policy <- policy
+      performance$type1_slot <- slot1
+      performance$type2_slot <- slot2
+
+      all_results[[result_index]] <- performance
+      result_index <- result_index + 1
+    }
+  }
+}
+
+# Combine all replications
+simulation_results <- bind_rows(all_results)
+
+# Save the replication-level results
+write.csv(
+  simulation_results,
+  "MRI_simulation_replication_results.csv",
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# Average results across replications
+# ------------------------------------------------------------
+
+summary_results <- simulation_results %>%
+  group_by(policy, type1_slot, type2_slot) %>%
+  summarise(
+    across(
+      c(
+        mean_lead_time,
+        q90_lead_time,
+        mean_waiting_time,
+        q90_waiting_time,
+        total_overtime,
+        overtime_days,
+        utilisation,
+        pct_delayed,
+        pct_finished_by_17
+      ),
+      list(
+        mean = ~ mean(.x),
+        sd = ~ sd(.x)
+      ),
+      .names = "{.col}_{.fn}"
+    ),
+    .groups = "drop"
+  )
+
+print(summary_results)
+
+write.csv(
+  summary_results,
+  "MRI_simulation_summary_results.csv",
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# Compare old and new policies
+# ------------------------------------------------------------
+
+comparison <- summary_results %>%
+  select(
+    policy,
+    type1_slot,
+    type2_slot,
+    mean_waiting_time_mean,
+    total_overtime_mean,
+    utilisation_mean,
+    mean_lead_time_mean
+  ) %>%
+  pivot_wider(
+    names_from = policy,
+    values_from = c(
+      mean_waiting_time_mean,
+      total_overtime_mean,
+      utilisation_mean,
+      mean_lead_time_mean
+    )
+  ) %>%
+  mutate(
+    waiting_time_difference =
+      mean_waiting_time_mean_new -
+      mean_waiting_time_mean_old,
+
+    overtime_difference =
+      total_overtime_mean_new -
+      total_overtime_mean_old,
+
+    utilisation_difference =
+      utilisation_mean_new -
+      utilisation_mean_old,
+
+    lead_time_difference =
+      mean_lead_time_mean_new -
+      mean_lead_time_mean_old
+  )
+
+print(comparison)
+
+write.csv(
+  comparison,
+  "MRI_old_vs_new_comparison.csv",
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# Figure 1: Mean waiting time
+# ------------------------------------------------------------
+
+p_wait <- ggplot(
+  summary_results,
+  aes(
+    x = factor(type1_slot),
+    y = mean_waiting_time_mean,
+    colour = factor(type2_slot),
+    group = factor(type2_slot)
+  )
+) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ policy) +
+  labs(
+    title = "Mean waiting time by slot length",
+    x = "Type 1 slot length (minutes)",
+    y = "Mean waiting time (minutes)",
+    colour = "Type 2 slot"
+  ) +
+  theme_minimal()
+
+print(p_wait)
+
+ggsave(
+  "MRI_mean_waiting_time.png",
+  p_wait,
+  width = 8,
+  height = 5
+)
+
+
+# ------------------------------------------------------------
+# Figure 2: Mean overtime
+# ------------------------------------------------------------
+
+p_overtime <- ggplot(
+  summary_results,
+  aes(
+    x = factor(type1_slot),
+    y = total_overtime_mean,
+    colour = factor(type2_slot),
+    group = factor(type2_slot)
+  )
+) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ policy) +
+  labs(
+    title = "Mean total overtime by slot length",
+    x = "Type 1 slot length (minutes)",
+    y = "Mean overtime (minutes)",
+    colour = "Type 2 slot"
+  ) +
+  theme_minimal()
+
+print(p_overtime)
+
+ggsave(
+  "MRI_mean_overtime.png",
+  p_overtime,
+  width = 8,
+  height = 5
+)
+
+
+# ------------------------------------------------------------
+# Figure 3: Mean utilisation
+# ------------------------------------------------------------
+
+p_utilisation <- ggplot(
+  summary_results,
+  aes(
+    x = factor(type1_slot),
+    y = utilisation_mean * 100,
+    colour = factor(type2_slot),
+    group = factor(type2_slot)
+  )
+) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ policy) +
+  labs(
+    title = "Machine utilisation by slot length",
+    x = "Type 1 slot length (minutes)",
+    y = "Utilisation (%)",
+    colour = "Type 2 slot"
+  ) +
+  theme_minimal()
+
+print(p_utilisation)
+
+ggsave(
+  "MRI_mean_utilisation.png",
+  p_utilisation,
+  width = 8,
+  height = 5
+)
+
+# ------------------------------------------------------------
+# Basic validation checks
+# ------------------------------------------------------------
+
+# Generate a small test dataset
+test_patients <- generate_demand(10)
+
+# Check that all durations are positive
+stopifnot(all(test_patients$duration > 0))
+
+# Check that all calls occur during the working day
+stopifnot(all(test_patients$call_time >= 0))
+stopifnot(all(test_patients$call_time <= DAY_LENGTH))
+
+# Allocate appointments using the old policy
+test_appointments <- allocate_appointments(
+  patients = test_patients,
+  slot1 = 30,
+  slot2 = 50,
+  policy = "old",
+  n_days = 10
+)
+
+# No patient should have an appointment on the day they called
+stopifnot(all(
+  test_appointments$appointment_day >
+    test_appointments$request_day
+))
+
+# Every planned slot must fit within regular working hours
+stopifnot(all(
+  test_appointments$appointment_start +
+    test_appointments$slot_length <= DAY_LENGTH
+))
+
+# Under the old policy, each type must use its dedicated machine
+stopifnot(all(
+  test_appointments$machine[
+    test_appointments$type == "Type 1"
+  ] == 1
+))
+
+stopifnot(all(
+  test_appointments$machine[
+    test_appointments$type == "Type 2"
+  ] == 2
+))
+
+# Check that booked slots do not overlap on the same machine-day
+overlap_check <- test_appointments %>%
+  arrange(machine, appointment_day, appointment_start) %>%
+  group_by(machine, appointment_day) %>%
+  mutate(
+    previous_end = lag(appointment_start + slot_length)
+  ) %>%
+  ungroup()
+
+stopifnot(all(
+  is.na(overlap_check$previous_end) |
+    overlap_check$appointment_start >=
+      overlap_check$previous_end
+))
+
+cat("All basic validation checks passed.\n")
+
+```
